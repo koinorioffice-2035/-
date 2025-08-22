@@ -1,0 +1,497 @@
+import React, { useEffect, useMemo, useState } from "react";
+import FullCalendar from "@fullcalendar/react";
+import timeGridPlugin from "@fullcalendar/timegrid";
+import interactionPlugin from "@fullcalendar/interaction";
+import koLocale from "@fullcalendar/core/locales/ko";
+
+// ===== Admin & Notifications Config =====
+// Add admin Google accounts here; only these users see the approval console.
+const ADMIN_EMAILS = [
+  "admin1@example.com",
+  "admin2@example.com",
+];
+
+// Optional: Google Apps Script or any HTTPS endpoint to fan out notifications (email/SMS/Kakao).
+// If provided, booking submissions and approvals will POST JSON to this URL.
+const NOTIFY_WEBHOOK_URL = ""; // e.g., https://script.google.com/macros/s/XXXXX/exec
+
+// Optional: Kakao Link JavaScript SDK (if you have a Kakao app key & registered domain).
+// If KAKAO_APP_KEY is set, we initialize Kakao and can open Kakao share; otherwise we just copy to clipboard.
+const KAKAO_APP_KEY = ""; // e.g., "0123456789abcdef0123456789abcdef"
+
+// ===== Google Calendar API Config =====
+const CLIENT_ID = "YOUR_OAUTH_CLIENT_ID.apps.googleusercontent.com"; // <-- replace
+const API_KEY = "YOUR_API_KEY"; // For public read of calendars
+const SCOPES = "https://www.googleapis.com/auth/calendar.events";
+const DISCOVERY_DOCS = ["https://www.googleapis.com/discovery/v1/apis/calendar/v3/rest"];
+
+// One Google Calendar per room (approved bookings live here)
+const CALENDAR_IDS: Record<string, string> = {
+  "LAB-1": "your_room1_calendar_id@group.calendar.google.com",
+  "LAB-2": "your_room2_calendar_id@group.calendar.google.com",
+  "LAB-3": "your_room3_calendar_id@group.calendar.google.com",
+  "LAB-4": "your_room4_calendar_id@group.calendar.google.com",
+  "LAB-5": "your_room5_calendar_id@group.calendar.google.com",
+};
+
+// A single calendar to collect NEW booking requests awaiting admin approval
+const PENDING_CALENDAR_ID = "your_pending_calendar_id@group.calendar.google.com"; // <-- create one calendar for all rooms
+
+// Display names
+const ROOM_DISPLAY: Record<string, string> = {
+  "LAB-1": "LAB-1 (Room 1)",
+  "LAB-2": "LAB-2 (Room 2)",
+  "LAB-3": "LAB-3 (Room 3)",
+  "LAB-4": "LAB-4 (Room 4)",
+  "LAB-5": "LAB-5 (Room 5)",
+};
+
+// Capacity rules
+const ROOM_RULES: Record<string, { min: number; max: number }> = {
+  "LAB-1": { min: 5, max: 40 },
+  "LAB-2": { min: 5, max: 20 },
+  "LAB-3": { min: 5, max: 20 },
+  "LAB-4": { min: 3, max: 10 },
+  "LAB-5": { min: 2, max: 8 },
+};
+
+// Fixed booking title
+const FIXED_TITLE = "코이노리 사무실 예약 페이즈";
+
+// Utils
+function toGoogleDate(date: Date) { return date.toISOString(); }
+
+function hitsLab5Blackout(start: Date, end: Date) {
+  const s = new Date(start), e = new Date(end);
+  function blackoutRange(anchor: Date) {
+    const d = new Date(anchor);
+    const diffToSat = (6 - d.getDay() + 7) % 7; // to Saturday
+    const sat = new Date(d); sat.setHours(0,0,0,0); sat.setDate(sat.getDate() + diffToSat);
+    const sat1300 = new Date(sat); sat1300.setHours(13,0,0,0);
+    const sunEnd = new Date(sat); sunEnd.setDate(sunEnd.getDate()+1); sunEnd.setHours(23,59,59,999);
+    return { sat1300, sunEnd };
+  }
+  const r1 = blackoutRange(s), r2 = blackoutRange(e);
+  const overlaps = (aS: Date, aE: Date, bS: Date, bE: Date) => aS < bE && aE > bS;
+  return overlaps(s,e,r1.sat1300,r1.sunEnd) || overlaps(s,e,r2.sat1300,r2.sunEnd);
+}
+
+function useScript(src: string, onload?: () => void) {
+  useEffect(() => {
+    if (!src) return;
+    const existing = document.querySelector(`script[src="${src}"]`);
+    if (existing) { onload && existing.addEventListener("load", onload); return; }
+    const s = document.createElement("script"); s.src = src; s.async = true; if (onload) s.onload = onload; document.body.appendChild(s);
+  }, [src, onload]);
+}
+
+function useGapi() {
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    if ((window as any).gapi) { setLoaded(true); return; }
+    const script = document.createElement("script");
+    script.src = "https://apis.google.com/js/api.js"; script.async = true; script.onload = () => setLoaded(true);
+    document.body.appendChild(script);
+  }, []);
+  return loaded;
+}
+
+export default function App() {
+  const gapiLoaded = useGapi();
+  const [isAuthed, setIsAuthed] = useState(false);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  const [activeRoom, setActiveRoom] = useState<keyof typeof CALENDAR_IDS>("LAB-1");
+  const [events, setEvents] = useState<any[]>([]);
+  const [visibleRange, setVisibleRange] = useState<{ start: Date; end: Date } | null>(null);
+
+  type Slot = { date: string; time: string };
+  const [slots, setSlots] = useState<Slot[]>([{ date: "", time: "" }]);
+  const [size, setSize] = useState<number>(5);
+  const [name, setName] = useState<string>("");
+  const [email, setEmail] = useState<string>("");
+  const [phone, setPhone] = useState<string>("");
+  const [notes, setNotes] = useState<string>("");
+
+  // Kakao SDK init (optional)
+  useScript(KAKAO_APP_KEY ? "https://t1.kakaocdn.net/kakao_js_sdk/2.7.2/kakao.min.js" : "", () => {
+    if (KAKAO_APP_KEY && (window as any).Kakao && !(window as any).Kakao.isInitialized()) {
+      (window as any).Kakao.init(KAKAO_APP_KEY);
+    }
+  });
+
+  // Init gapi client
+  async function initClient() {
+    // @ts-ignore
+    const gapi = (window as any).gapi;
+    await new Promise<void>((resolve) => gapi.load("client:auth2", resolve));
+    await gapi.client.init({ apiKey: API_KEY, clientId: CLIENT_ID, discoveryDocs: DISCOVERY_DOCS, scope: SCOPES });
+    const auth = gapi.auth2.getAuthInstance();
+    const setSignedIn = async (signedIn: boolean) => {
+      setIsAuthed(signedIn);
+      if (signedIn) {
+        const p = auth.currentUser.get().getBasicProfile();
+        setUserEmail(p?.getEmail() || null);
+      } else {
+        setUserEmail(null);
+      }
+    };
+    setSignedIn(auth.isSignedIn.get());
+    auth.isSignedIn.listen(setSignedIn);
+  }
+  useEffect(() => { if (gapiLoaded) initClient(); /* eslint-disable-next-line */ }, [gapiLoaded]);
+
+  function signIn() { (window as any).gapi.auth2.getAuthInstance().signIn(); }
+  function signOut() { (window as any).gapi.auth2.getAuthInstance().signOut(); }
+
+  const isAdmin = !!(userEmail && ADMIN_EMAILS.includes(userEmail));
+
+  function composeDateTime(dStr: string, tStr: string) {
+    if (!dStr || !tStr) return null; const [y,m,d] = dStr.split("-").map(Number); const [hh,mm] = tStr.split(":").map(Number);
+    return new Date(y, (m||1)-1, d||1, hh||0, mm||0, 0);
+  }
+
+  async function loadEvents(roomKey: string, start: Date, end: Date) {
+    try {
+      const gapi = (window as any).gapi; if (!gapi?.client) return;
+      const resp = await gapi.client.calendar.events.list({ calendarId: CALENDAR_IDS[roomKey], timeMin: toGoogleDate(start), timeMax: toGoogleDate(end), singleEvents: true, orderBy: "startTime", maxResults: 2500 });
+      const items = (resp.result.items || []).map((ev: any) => ({ id: ev.id, title: ev.summary || FIXED_TITLE, start: ev.start?.dateTime || ev.start?.date, end: ev.end?.dateTime || ev.end?.date }));
+      setEvents(items);
+    } catch (e) { console.error(e); }
+  }
+
+  useEffect(() => { if (!visibleRange) return; loadEvents(activeRoom, visibleRange.start, visibleRange.end); /* eslint-disable-next-line */ }, [activeRoom, visibleRange, isAuthed, gapiLoaded]);
+
+  // Admin: load pending requests in range
+  const [pending, setPending] = useState<any[]>([]);
+  async function loadPending(start: Date, end: Date) {
+    if (!isAdmin) return;
+    try {
+      const gapi = (window as any).gapi; if (!gapi?.client) return;
+      const resp = await gapi.client.calendar.events.list({ calendarId: PENDING_CALENDAR_ID, timeMin: toGoogleDate(start), timeMax: toGoogleDate(end), singleEvents: true, orderBy: "startTime", maxResults: 2500 });
+      setPending(resp.result.items || []);
+    } catch (e) { console.error(e); }
+  }
+  useEffect(() => { if (!visibleRange || !isAdmin) return; loadPending(visibleRange.start, visibleRange.end); /* eslint-disable-next-line */ }, [visibleRange, isAdmin]);
+
+  async function hasConflict(roomKey: string, start: Date, end: Date) {
+    const gapi = (window as any).gapi;
+    const resp = await gapi.client.calendar.events.list({ calendarId: CALENDAR_IDS[roomKey], timeMin: toGoogleDate(start), timeMax: toGoogleDate(end), singleEvents: true, orderBy: "startTime" });
+    return (resp.result.items || []).length > 0;
+  }
+
+  async function createEvent(calendarId: string, roomKey: string, start: Date, end: Date, attendeeEmails: string[] = []) {
+    const gapi = (window as any).gapi;
+    const summary = `${FIXED_TITLE} — ${roomKey}`;
+    const description = [
+      `Booked by: ${name || "(no name)"}`,
+      email ? `Email: ${email}` : null,
+      phone ? `Phone: ${phone}` : null,
+      `Party size: ${size}`,
+      notes ? `Notes: ${notes}` : null,
+    ].filter(Boolean).join("
+");
+
+    const attendees = attendeeEmails.map((em) => ({ email: em }));
+    if (email) attendees.push({ email });
+
+    return gapi.client.calendar.events.insert({
+      calendarId,
+      resource: {
+        summary, description,
+        start: { dateTime: toGoogleDate(start), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Seoul" },
+        end:   { dateTime: toGoogleDate(end),   timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Seoul" },
+        attendees,
+        reminders: { useDefault: true },
+        extendedProperties: { private: { room: roomKey, partySize: String(size), phone } },
+      },
+      sendUpdates: "all",
+    });
+  }
+
+  async function deleteEvent(calendarId: string, eventId: string) {
+    const gapi = (window as any).gapi;
+    return gapi.client.calendar.events.delete({ calendarId, eventId, sendUpdates: "all" });
+  }
+
+  async function notify(payload: any) {
+    if (!NOTIFY_WEBHOOK_URL) return; // Optional
+    try {
+      await fetch(NOTIFY_WEBHOOK_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    } catch (e) { console.error("notify failed", e); }
+  }
+
+  // User submits NEW request: create 1-hour events on PENDING calendar, not on room calendar yet.
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault(); setError(null); setSuccess(null);
+    const rule = ROOM_RULES[activeRoom];
+    if (size < rule.min || size > rule.max) { setError(`${ROOM_DISPLAY[activeRoom]} allows between ${rule.min} and ${rule.max} people. You entered ${size}.`); return; }
+    const cleaned = slots.filter(s => s.date && s.time);
+    if (cleaned.length === 0) { setError("최소 1개의 1시간 슬롯을 선택해주세요."); return; }
+    if (!(window as any).gapi?.auth2?.getAuthInstance()?.isSignedIn.get()) { setError("Google로 먼저 로그인해주세요."); return; }
+
+    try {
+      setLoading(true);
+      const toCreate: { start: Date; end: Date }[] = cleaned.map(s => { const start = composeDateTime(s.date, s.time)!; return { start, end: new Date(start.getTime()+60*60*1000) }; });
+      if (activeRoom === "LAB-5") {
+        for (const {start,end} of toCreate) { if (hitsLab5Blackout(start,end)) { setError("LAB-5는 토요일 13:00부터 일요일 종일 예약할 수 없습니다."); setLoading(false); return; } }
+      }
+
+      // Create pending events (invite admins so they get emails)
+      const adminEmails = ADMIN_EMAILS;
+      for (const { start, end } of toCreate) {
+        await createEvent(PENDING_CALENDAR_ID, activeRoom, start, end, adminEmails);
+      }
+
+      setSuccess("예약 요청이 접수되었습니다. 관리자가 승인하면 확정됩니다.");
+      await notify({ type: "booking_request", room: activeRoom, slots: toCreate.map(s=>({ start: s.start, end: s.end })), name, email, phone, size, notes });
+      setSlots([{ date: "", time: "" }]); setNotes("");
+    } catch (err: any) {
+      console.error(err); setError(err?.result?.error?.message || err?.message || "예약 요청 중 오류가 발생했습니다.");
+    } finally { setLoading(false); }
+  }
+
+  // Admin approval: move from PENDING to room calendar (after conflict checks)
+  async function approveRequest(pEv: any) {
+    try {
+      setLoading(true); setError(null); setSuccess(null);
+      const roomKey = pEv.extendedProperties?.private?.room || extractRoomFromSummary(pEv.summary);
+      if (!roomKey || !CALENDAR_IDS[roomKey]) { setError("해당 요청의 룸 정보를 찾을 수 없습니다."); return; }
+      const start = new Date(pEv.start.dateTime || pEv.start.date);
+      const end   = new Date(pEv.end.dateTime   || pEv.end.date);
+      if (roomKey === "LAB-5" && hitsLab5Blackout(start,end)) { setError("LAB-5 블랙아웃 시간입니다."); return; }
+      if (await hasConflict(roomKey, start, end)) { setError("이미 승인된 예약이 있어 충돌합니다."); return; }
+
+      await createEvent(CALENDAR_IDS[roomKey], roomKey, start, end, []);
+      await deleteEvent(PENDING_CALENDAR_ID, pEv.id);
+      setSuccess("요청이 승인되어 확정 캘린더에 등록되었습니다.");
+      if (visibleRange) { await loadEvents(roomKey, visibleRange.start, visibleRange.end); await loadPending(visibleRange.start, visibleRange.end); }
+      await notify({ type: "booking_approved", room: roomKey, start, end, requesterEmail: pEv.attendees?.find((a:any)=>!ADMIN_EMAILS.includes(a.email))?.email || null });
+    } catch (e: any) {
+      console.error(e); setError(e?.message || "승인 처리 중 오류가 발생했습니다.");
+    } finally { setLoading(false); }
+  }
+
+  function extractRoomFromSummary(summary: string = "") {
+    const m = summary.match(/LAB-[1-5]/); return m ? m[0] : null;
+  }
+
+  async function rejectRequest(pEv: any) {
+    try {
+      setLoading(true); setError(null); setSuccess(null);
+      await deleteEvent(PENDING_CALENDAR_ID, pEv.id);
+      setSuccess("요청이 거절되어 삭제되었습니다.");
+      if (visibleRange) await loadPending(visibleRange.start, visibleRange.end);
+      await notify({ type: "booking_rejected", eventId: pEv.id });
+    } catch (e: any) { console.error(e); setError(e?.message || "거절 처리 중 오류가 발생했습니다."); }
+    finally { setLoading(false); }
+  }
+
+  // Compose Kakao-friendly message
+  function composeKakaoText(roomKey: string, start: Date, end: Date) {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const d = `${start.getFullYear()}-${pad(start.getMonth()+1)}-${pad(start.getDate())}`;
+    const t = `${pad(start.getHours())}:${pad(start.getMinutes())}~${pad(end.getHours())}:${pad(end.getMinutes())}`;
+    return `${FIXED_TITLE}
+Room: ${ROOM_DISPLAY[roomKey]}
+일시: ${d} ${t}
+예약자: ${name || "(미기입)"}
+연락처: ${phone || "(미기입)"}
+인원: ${size}명
+비고: ${notes || "-"}`;
+  }
+
+  async function copyKakaoMessageForNextSlot() {
+    // Try to use first filled slot for preview; otherwise alert
+    const s = slots.find(sl => sl.date && sl.time); if (!s) { alert("먼저 슬롯을 선택해주세요."); return; }
+    const start = composeDateTime(s.date, s.time)!; const end = new Date(start.getTime()+60*60*1000);
+    const text = composeKakaoText(activeRoom, start, end);
+    try {
+      await navigator.clipboard.writeText(text);
+      alert("메시지가 클립보드에 복사되었습니다. 카카오톡에 붙여넣기 하세요.");
+    } catch {
+      // Fallback
+      const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta); alert("복사되었습니다. 카카오톡에 붙여넣기 하세요.");
+    }
+  }
+
+  function shareViaKakaoLink() {
+    if (!KAKAO_APP_KEY || !(window as any).Kakao?.Share) { copyKakaoMessageForNextSlot(); return; }
+    const s = slots.find(sl => sl.date && sl.time); if (!s) { alert("먼저 슬롯을 선택해주세요."); return; }
+    const start = composeDateTime(s.date, s.time)!; const end = new Date(start.getTime()+60*60*1000);
+    const text = composeKakaoText(activeRoom, start, end);
+    (window as any).Kakao.Share.sendDefault({
+      objectType: "text",
+      text,
+      link: { mobileWebUrl: window.location.href, webUrl: window.location.href },
+    });
+  }
+
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Seoul";
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-900">
+      <header className="sticky top-0 z-10 bg-white border-b">
+        <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
+          <h1 className="text-2xl font-bold">{FIXED_TITLE}</h1>
+          <div className="flex items-center gap-3">
+            <span className="text-sm text-gray-500">Timezone: {tz}</span>
+            {isAuthed ? (
+              <button onClick={signOut} className="px-3 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-sm">Sign out</button>
+            ) : (
+              <button onClick={signIn} className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm shadow">Google로 로그인</button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-4 py-8 space-y-8">
+        {/* Room switcher */}
+        <div className="bg-white rounded-2xl shadow p-4 flex flex-wrap items-center gap-2">
+          {Object.keys(CALENDAR_IDS).map((rk) => (
+            <button key={rk} onClick={() => setActiveRoom(rk as any)} className={`px-3 py-1.5 rounded-xl text-sm border ${activeRoom === rk ? "bg-indigo-600 text-white border-indigo-600" : "bg-white hover:bg-gray-50"}`}>
+              {ROOM_DISPLAY[rk]}
+            </button>
+          ))}
+        </div>
+
+        {/* Calendar view */}
+        <div className="bg-white rounded-2xl shadow p-4">
+          <FullCalendar
+            plugins={[timeGridPlugin, interactionPlugin]}
+            initialView="timeGridWeek"
+            locale={koLocale}
+            slotDuration="01:00:00"
+            allDaySlot={false}
+            height="auto"
+            expandRows={true}
+            events={events}
+            datesSet={(arg) => { setVisibleRange({ start: arg.start, end: arg.end }); }}
+            headerToolbar={{ left: "prev,next today", center: ROOM_DISPLAY[activeRoom], right: "timeGridDay,timeGridWeek" }}
+            nowIndicator={true}
+          />
+          <p className="text-xs text-gray-500 mt-2">* 캘린더는 승인된 예약만 표시됩니다. 아래 폼에서 요청을 제출하면 관리자가 승인합니다.</p>
+        </div>
+
+        {/* Booking form */}
+        <div className="grid md:grid-cols-5 gap-6">
+          <section className="md:col-span-3">
+            <div className="bg-white rounded-2xl shadow p-6">
+              <h2 className="text-xl font-semibold mb-4">예약 요청 — {ROOM_DISPLAY[activeRoom]}</h2>
+              <form onSubmit={handleSubmit} className="space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium mb-1">인원 수</label>
+                    <input type="number" value={size} min={1} onChange={(e) => setSize(Number(e.target.value))} className="w-full border rounded-xl px-3 py-2" />
+                    <p className="text-xs text-gray-500 mt-1">최소 {ROOM_RULES[activeRoom].min}명, 최대 {ROOM_RULES[activeRoom].max}명</p>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-1">이름</label>
+                    <input type="text" value={name} onChange={(e) => setName(e.target.value)} className="w-full border rounded-xl px-3 py-2" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-1">이메일 (선택)</label>
+                    <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full border rounded-xl px-3 py-2" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-1">전화번호 (카카오톡 연락용)</label>
+                    <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} className="w-full border rounded-xl px-3 py-2" placeholder="010-1234-5678" />
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold">1시간 슬롯 선택</h3>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => setSlots([...slots, { date: "", time: "" }])} className="px-3 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-sm">+ 1시간 슬롯 추가</button>
+                      <button type="button" onClick={shareViaKakaoLink} className="px-3 py-1.5 rounded-xl bg-yellow-100 hover:bg-yellow-200 text-sm">카카오톡으로 공유</button>
+                    </div>
+                  </div>
+                  {slots.map((slot, idx) => (
+                    <div key={idx} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                      <div>
+                        <label className="block text-xs font-medium mb-1">날짜</label>
+                        <input type="date" value={slot.date} onChange={(e) => { const copy=[...slots]; copy[idx]={...copy[idx], date:e.target.value}; setSlots(copy); }} className="w-full border rounded-xl px-3 py-2" />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium mb-1">시작 시간</label>
+                        <input type="time" value={slot.time} onChange={(e) => { const copy=[...slots]; copy[idx]={...copy[idx], time:e.target.value}; setSlots(copy); }} className="w-full border rounded-xl px-3 py-2" step={60*60} />
+                        <p className="text-[11px] text-gray-500 mt-1">* 각 슬롯은 자동으로 1시간입니다.</p>
+                      </div>
+                      <div className="flex gap-2">
+                        <button type="button" onClick={() => setSlots(slots.filter((_, i) => i !== idx))} className="px-3 py-2 rounded-xl border text-sm">삭제</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium mb-1">비고</label>
+                  <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full border rounded-xl px-3 py-2" placeholder="용도, 특이사항 등" />
+                </div>
+
+                {error && <div className="rounded-xl border border-red-300 bg-red-50 text-red-700 px-3 py-2 text-sm">{error}</div>}
+                {success && <div className="rounded-xl border border-green-300 bg-green-50 text-green-700 px-3 py-2 text-sm">{success}</div>}
+
+                <button type="submit" disabled={loading} className="w-full md:w-auto px-5 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-medium shadow disabled:opacity-60">
+                  {loading ? "요청 전송 중..." : "예약 요청 제출"}
+                </button>
+              </form>
+            </div>
+          </section>
+
+          {/* Admin Console */}
+          <aside className="md:col-span-2 space-y-6">
+            <div className="bg-white rounded-2xl shadow p-6">
+              <h3 className="text-lg font-semibold mb-2">이용 안내</h3>
+              <ul className="text-sm list-disc pl-5 space-y-2">
+                <li>캘린더는 한국어 표기로 표시되며, 룸 이름은 <strong>LAB-1 ~ LAB-5</strong> (영문) 입니다.</li>
+                <li>예약은 <strong>1시간 단위</strong>로만 가능하며, 여러 시간은 슬롯을 추가해 제출하세요.</li>
+                <li>요청은 먼저 <strong>대기(Pending) 캘린더</strong>에 저장되고, 관리자가 승인하면 확정 캘린더에 이동합니다.</li>
+                <li>LAB-5는 <strong>토요일 13:00부터 일요일 종일</strong> 예약 불가입니다.</li>
+              </ul>
+            </div>
+
+            {isAdmin && (
+              <div className="bg-white rounded-2xl shadow p-6">
+                <h3 className="text-lg font-semibold mb-3">관리자 승인 콘솔</h3>
+                {!visibleRange ? (
+                  <p className="text-sm text-gray-500">캘린더 범위를 불러오는 중...</p>
+                ) : pending.length === 0 ? (
+                  <p className="text-sm text-gray-500">대기 중인 요청이 없습니다.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {pending.map((ev: any) => {
+                      const start = new Date(ev.start.dateTime || ev.start.date);
+                      const end = new Date(ev.end.dateTime || ev.end.date);
+                      const roomKey = ev.extendedProperties?.private?.room || extractRoomFromSummary(ev.summary) || "";
+                      return (
+                        <div key={ev.id} className="border rounded-xl p-3">
+                          <div className="text-sm font-medium">{ev.summary}</div>
+                          <div className="text-xs text-gray-600">{roomKey} • {start.toLocaleString()} ~ {end.toLocaleString()}</div>
+                          <div className="text-xs text-gray-600">요청자: {ev.description?.split("
+")[0]?.replace("Booked by: ", "") || "-"}</div>
+                          <div className="mt-2 flex gap-2">
+                            <button onClick={() => approveRequest(ev)} className="px-3 py-1.5 rounded-lg bg-green-600 text-white text-sm">승인</button>
+                            <button onClick={() => rejectRequest(ev)} className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-sm">거절</button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </aside>
+        </div>
+      </main>
+
+      <footer className="max-w-7xl mx-auto px-4 py-8 text-center text-sm text-gray-500">
+        {FIXED_TITLE} — Google Calendar 승인형 룸 예약
+      </footer>
+    </div>
+  );
+}
